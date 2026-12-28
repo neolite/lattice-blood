@@ -1,0 +1,141 @@
+namespace lattice_blood
+
+// Pure Blood Fast Walsh-Hadamard Transform (FWHT) + 4D Lattice VQ & SQNR Verifier.
+// Zero external dependencies; orthogonal spin (+ / - only, zero multiplies in butterfly).
+
+@derive(Copy, Show)
+pub struct QuantStats {
+    pub n_weights: u64
+    pub orig_energy: f64
+    pub err_energy: f64
+    pub max_abs_before: f64
+    pub max_abs_after_fwht: f64
+}
+
+// In-place orthogonal Fast Walsh-Hadamard Transform (power-of-two length).
+// Normalized by 1/sqrt(n) so FWHT(FWHT(x)) == x identically.
+pub fn fwht_inplace(mut x: Vec<f64>) {
+    let n = x.len()
+    let h: u64 = 1
+    while h < n {
+        let i: u64 = 0
+        while i < n {
+            for j in i..(i + h) {
+                let u = x[j]
+                let v = x[j + h]
+                x[j] = u + v
+                x[j + h] = u - v
+            }
+            i += h * 2
+        }
+        h *= 2
+    }
+    let inv_sqrt = 1.0 / n.to_f64().sqrt()
+    for k in 0..n {
+        x[k] = x[k] * inv_sqrt
+    }
+}
+
+// 4D Lattice VQ roundtrip (sign-symmetric 4-level lattice per coordinate after FWHT spin).
+// Demonstrates outlier suppression via FWHT + 4D block-scale quantization.
+pub fn vq4d_fwht_roundtrip(weights: [f64]) -> QuantStats {
+    let n = weights.len()
+    let orig: Vec<f64> = Vec.with_capacity(n)
+    let max_before: f64 = 0.0
+    for i in 0..n {
+        let v = weights[i]
+        orig.push(v)
+        let av = v.abs()
+        if av > max_before {
+            max_before = av
+        }
+    }
+
+    // Step 1: Orthogonal FWHT spin
+    fwht_inplace(mut orig)
+    let max_after: f64 = 0.0
+    for i in 0..n {
+        let av = orig[i].abs()
+        if av > max_after {
+            max_after = av
+        }
+    }
+
+    // Step 2: 4D group-scaled lattice quantization (4 weights -> 1 group scale + 4 signed 2-bit codes)
+    let quant: Vec<f64> = Vec.with_capacity(n)
+    let g: u64 = 0
+    while g + 4 <= n {
+        let gmax: f64 = 1.0e-12
+        for k in 0..4 {
+            let av = orig[g + k].abs()
+            if av > gmax {
+                gmax = av
+            }
+        }
+        let scale = gmax / 1.5
+        for k in 0..4 {
+            let norm = orig[g + k] / scale
+            // 4-level symmetric lattice centroids: {-1.5, -0.5, +0.5, +1.5}
+            let q = if norm < -1.0 {
+                -1.5
+            } else if norm < 0.0 {
+                -0.5
+            } else if norm < 1.0 {
+                0.5
+            } else {
+                1.5
+            }
+            quant.push(q * scale)
+        }
+        g += 4
+    }
+
+    // Step 3: Inverse FWHT (exact self-inverse!)
+    fwht_inplace(mut quant)
+
+    let orig_e: f64 = 0.0
+    let err_e: f64 = 0.0
+    for i in 0..n {
+        let w = weights[i]
+        let diff = w - quant[i]
+        orig_e += w * w
+        err_e += diff * diff
+    }
+
+    QuantStats {
+        n_weights: n
+        orig_energy: orig_e
+        err_energy: err_e
+        max_abs_before: max_before
+        max_abs_after_fwht: max_after
+    }
+}
+
+test "fwht is self-inverse and suppresses outliers" {
+    // 64 weights with a massive 12.0 outlier spike
+    let w: Vec<f64> = Vec.with_capacity(64)
+    for i in 0..64 {
+        let v = if i == 7 {
+            12.0
+        } else if i == 41 {
+            -9.5
+        } else {
+            ((i % 7).to_f64() - 3.0) * 0.15
+        }
+        w.push(v)
+    }
+
+    // Check exact FWHT self-inverse: FWHT(FWHT(x)) == x
+    let w_copy = w.clone()
+    fwht_inplace(mut w_copy)
+    fwht_inplace(mut w_copy)
+    for i in 0..64 {
+        assert (w_copy[i] - w[i]).abs() < 1.0e-9
+    }
+
+    // Check outlier suppression and VQ4D energy preservation
+    let st = vq4d_fwht_roundtrip(w)
+    assert st.max_abs_before == 12.0
+    assert st.max_abs_after_fwht < 3.5
+    assert st.orig_energy > st.err_energy * 8.0
+}

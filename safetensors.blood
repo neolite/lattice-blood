@@ -1,0 +1,357 @@
+namespace lattice_blood
+
+// Pure Blood Safetensors v1 binary header parser & zero-copy tensor slice extractor.
+// Format: [8-byte little-endian header_len][header_len UTF-8 JSON][raw tensor payload]
+
+@derive(Copy, Eq, Show)
+pub enum DType {
+    U32
+    BF16
+    F16
+    F32
+    F64
+    I32
+    I64
+    U8
+    I8
+    Bool
+    Unknown
+}
+
+@derive(Show)
+pub enum SafetensorsError {
+    TruncatedHeader
+    InvalidHeaderLength
+    InvalidJson
+    TensorNotFound { name: str }
+    OutOfBounds { name: str }
+}
+
+pub struct TensorMeta {
+    pub name: str
+    pub dtype: DType
+    pub shape: Vec<u64>
+    pub data_start: u64
+    pub data_end: u64
+}
+
+pub struct SafetensorsFile {
+    pub header_len: u64
+    pub data_offset: u64
+    pub tensors: Map<str, TensorMeta>
+}
+
+pub fn parse_dtype(s: str) -> DType {
+    if s == "U32" {
+        .U32
+    } else if s == "BF16" {
+        .BF16
+    } else if s == "F16" {
+        .F16
+    } else if s == "F32" {
+        .F32
+    } else if s == "F64" {
+        .F64
+    } else if s == "I32" {
+        .I32
+    } else if s == "I64" {
+        .I64
+    } else if s == "U8" {
+        .U8
+    } else if s == "I8" {
+        .I8
+    } else if s == "BOOL" {
+        .Bool
+    } else {
+        .Unknown
+    }
+}
+
+pub fn tensor_numel(meta: TensorMeta) -> u64 {
+    let n: u64 = 1
+    for i in 0..meta.shape.len() {
+        n *= meta.shape[i]
+    }
+    n
+}
+
+fn read_u64_le(bytes: [u8], off: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8 {
+        v = v | (bytes[off + i].to_u64() << (i * 8))
+    }
+    v
+}
+
+// Skip ASCII whitespace in JSON buffer
+fn skip_ws(b: [u8], pos: u64) -> u64 {
+    let p = pos
+    let n = b.len()
+    while p < n {
+        let c = b[p]
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            p += 1
+        } else {
+            break
+        }
+    }
+    p
+}
+
+fn parse_json_string(b: [u8], pos: u64) -> (str, u64) fails { SafetensorsError } {
+    let p = skip_ws(b, pos)
+    if p >= b.len() || b[p] != 34 {
+        fail .InvalidJson
+    }
+    p += 1
+    let out = std.bytes.Bytes.new()
+    while p < b.len() {
+        let c = b[p]
+        if c == 34 {
+            let s = try { out.to_str()? } catch { std.Malformed { .. } => fail .InvalidJson }
+            return (s, p + 1)
+        }
+        if c == 92 {
+            // Backslash escape
+            p += 1
+            if p >= b.len() {
+                fail .InvalidJson
+            }
+            out.push_byte(b[p])
+            p += 1
+        } else {
+            out.push_byte(c)
+            p += 1
+        }
+    }
+    fail .InvalidJson
+}
+
+fn parse_json_u64(b: [u8], pos: u64) -> (u64, u64) fails { SafetensorsError } {
+    let p = skip_ws(b, pos)
+    let start = p
+    let val: u64 = 0
+    while p < b.len() {
+        let c = b[p]
+        if c >= 48 && c <= 57 {
+            val = val * 10 + (c - 48).to_u64()
+            p += 1
+        } else {
+            break
+        }
+    }
+    if p == start {
+        fail .InvalidJson
+    }
+    (val, p)
+}
+
+fn skip_json_value(b: [u8], pos: u64) -> u64 fails { SafetensorsError } {
+    let p = skip_ws(b, pos)
+    if p >= b.len() {
+        fail .InvalidJson
+    }
+    let c = b[p]
+    if c == 34 {
+        let (_, next) = parse_json_string(b, p)?
+        return next
+    }
+    if c == 123 || c == 91 {
+        let depth: u64 = 1
+        p += 1
+        while p < b.len() && depth > 0 {
+            let ch = b[p]
+            if ch == 34 {
+                let (_, next) = parse_json_string(b, p)?
+                p = next
+            } else if ch == 123 || ch == 91 {
+                depth += 1
+                p += 1
+            } else if ch == 125 || ch == 93 {
+                depth -= 1
+                p += 1
+            } else {
+                p += 1
+            }
+        }
+        return p
+    }
+    while p < b.len() {
+        let ch = b[p]
+        if ch == 44 || ch == 125 || ch == 93 || ch == 32 || ch == 10 || ch == 13 || ch == 9 {
+            break
+        }
+        p += 1
+    }
+    p
+}
+
+fn parse_u64_array(b: [u8], pos: u64) -> (Vec<u64>, u64) fails { SafetensorsError } {
+    let p = skip_ws(b, pos)
+    if p >= b.len() || b[p] != 91 {
+        fail .InvalidJson
+    }
+    p += 1
+    let arr: Vec<u64> = []
+    loop () {
+        p = skip_ws(b, p)
+        if p >= b.len() {
+            fail .InvalidJson
+        }
+        if b[p] == 93 {
+            return (arr, p + 1)
+        }
+        let (v, next) = parse_json_u64(b, p)?
+        arr.push(v)
+        p = skip_ws(b, next)
+        if p < b.len() && b[p] == 44 {
+            p += 1
+        }
+    }
+}
+
+fn parse_tensor_obj(b: [u8], name: str, pos: u64) -> (TensorMeta, u64) fails { SafetensorsError } {
+    let p = skip_ws(b, pos)
+    if p >= b.len() || b[p] != 123 {
+        fail .InvalidJson
+    }
+    p += 1
+    let dtype: DType = .Unknown
+    let shape: Vec<u64> = []
+    let d_start: u64 = 0
+    let d_end: u64 = 0
+    loop () {
+        p = skip_ws(b, p)
+        if p >= b.len() {
+            fail .InvalidJson
+        }
+        if b[p] == 125 {
+            let meta = TensorMeta {
+                name: name.clone()
+                dtype: dtype
+                shape: move shape
+                data_start: d_start
+                data_end: d_end
+            }
+            return (meta, p + 1)
+        }
+        let (key, after_k) = parse_json_string(b, p)?
+        p = skip_ws(b, after_k)
+        if p >= b.len() || b[p] != 58 {
+            fail .InvalidJson
+        }
+        p += 1
+        if key == "dtype" {
+            let (ds, next) = parse_json_string(b, p)?
+            dtype = parse_dtype(ds)
+            p = next
+        } else if key == "shape" {
+            let (sh, next) = parse_u64_array(b, p)?
+            shape = move sh
+            p = next
+        } else if key == "data_offsets" {
+            let (offs, next) = parse_u64_array(b, p)?
+            if offs.len() != 2 {
+                fail .InvalidJson
+            }
+            d_start = offs[0]
+            d_end = offs[1]
+            p = next
+        } else {
+            p = skip_json_value(b, p)?
+        }
+        p = skip_ws(b, p)
+        if p < b.len() && b[p] == 44 {
+            p += 1
+        }
+    }
+}
+
+// Parse a Safetensors v1 buffer and return all tensor metadata entries.
+pub fn parse_safetensors(bytes: [u8]) -> SafetensorsFile fails { SafetensorsError } {
+    if bytes.len() < 8 {
+        fail .TruncatedHeader
+    }
+    let hlen = read_u64_le(bytes, 0)
+    if hlen == 0 || hlen > 64 * 1024 * 1024 || 8 + hlen > bytes.len() {
+        fail .InvalidHeaderLength
+    }
+    let hdr = bytes[8..(8 + hlen)]
+    let p = skip_ws(hdr, 0)
+    if p >= hdr.len() || hdr[p] != 123 {
+        fail .InvalidJson
+    }
+    p += 1
+    let map: Map<str, TensorMeta> = Map.new()
+    loop () {
+        p = skip_ws(hdr, p)
+        if p >= hdr.len() {
+            fail .InvalidJson
+        }
+        if hdr[p] == 125 {
+            break
+        }
+        let (tname, after_k) = parse_json_string(hdr, p)?
+        p = skip_ws(hdr, after_k)
+        if p >= hdr.len() || hdr[p] != 58 {
+            fail .InvalidJson
+        }
+        p += 1
+        if tname == "__metadata__" {
+            p = skip_json_value(hdr, p)?
+        } else {
+            let (meta, next) = parse_tensor_obj(hdr, tname, p)?
+            map.insert(move tname, move meta)
+            p = next
+        }
+        p = skip_ws(hdr, p)
+        if p < hdr.len() && hdr[p] == 44 {
+            p += 1
+        }
+    }
+    SafetensorsFile {
+        header_len: hlen
+        data_offset: 8 + hlen
+        tensors: move map
+    }
+}
+
+// Extract the raw byte slice of a named tensor from the full file buffer.
+pub fn read_tensor_bytes(sf: SafetensorsFile, file_bytes: [u8], name: str) -> Vec<u8> fails { SafetensorsError } {
+    let .Some(meta) = sf.tensors.get_view(name) else {
+        fail .TensorNotFound { name: name.clone() }
+    }
+    let start = sf.data_offset + meta.data_start
+    let end = sf.data_offset + meta.data_end
+    if end < start || end > file_bytes.len() {
+        fail .OutOfBounds { name: name.clone() }
+    }
+    let out: Vec<u8> = Vec.with_capacity(end - start)
+    for i in start..end {
+        out.push(file_bytes[i])
+    }
+    out
+}
+
+test "parse synthetic safetensors v1 buffer" {
+    let hdr = r#"{"__metadata__":{"format":"pt"},"w.norm":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]}}"#
+    let buf = std.bytes.Bytes.new()
+    buf.push_u64_le(hdr.len())
+    buf.push_str(hdr)
+    for i in 0..16 {
+        buf.push_byte((i + 1).to_u8())
+    }
+    let raw = buf.view_of()
+    let sf = parse_safetensors(raw)?
+    assert sf.tensors.len() == 1
+    let .Some(m) = sf.tensors.get_view("w.norm") else {
+        assert false
+        return
+    }
+    assert m.dtype == .F32
+    assert tensor_numel(m) == 4
+    let payload = read_tensor_bytes(sf, raw, "w.norm")?
+    assert payload.len() == 16
+    assert payload[0] == 1
+    assert payload[15] == 16
+}

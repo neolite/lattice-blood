@@ -1,0 +1,13 @@
+Package {
+    name: "lattice_blood"
+    version: "0.1.0"
+    entry: "lattice_blood.main"
+    ffi: Ffi {
+        symbols: ["mc_*"]
+        macos: Link {
+            libs: ["lattice_metal"]
+            lib_dirs: ["vendor/lib"]
+            frameworks: ["Metal", "MetalPerformanceShaders", "Foundation"]
+        }
+    }
+}

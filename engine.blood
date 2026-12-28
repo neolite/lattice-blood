@@ -1,0 +1,153 @@
+namespace lattice_blood
+
+// Full Inkling-2-Mini 48-visit Engine Orchestrator in Blood 0.0.25:
+// Connects Tokenizer -> Schedule (48 visits) -> FWHT + VQ4D -> Safetensors -> Metal GPU -> Sampler.
+
+@derive(Copy, Show)
+pub struct EngineConfig {
+    pub loop_passes: u64
+    pub core_mode: QuantMode
+    pub outer_mode: QuantMode
+    pub max_ctx: u64
+    pub kv_k4v2: bool
+    pub sampler: SamplerConfig
+}
+
+pub fn default_ultra_config() -> EngineConfig {
+    EngineConfig {
+        loop_passes: 3
+        core_mode: .Vq4d12bSgn
+        outer_mode: .Vq4d10bSgn
+        max_ctx: 65536
+        kv_k4v2: true
+        sampler: default_greedy_config()
+    }
+}
+
+// Compute estimated KV-cache footprint in MiB (K4V2 = 6.375 KB/tok vs FP16 = 32.5 KB/tok).
+pub fn estimate_kv_mib(max_ctx: u64, kv_k4v2: bool) -> f64 {
+    let kb_per_tok = if kv_k4v2 { 6.375 } else { 32.5 }
+    (max_ctx.to_f64() * kb_per_tok) / 1024.0
+}
+
+pub fn run_full_engine_check(cfg: EngineConfig, prompt: str) -> str needs { GpuCompute } fails { GpuError } {
+    // 1. Build 48-visit Looped MoE schedule
+    let sched = build_schedule(cfg.core_mode, cfg.outer_mode, cfg.loop_passes)
+    let core_bpw = quant_bpw(cfg.core_mode)
+    let core_lut = quant_lut_kb(cfg.core_mode)
+    let outer_bpw = quant_bpw(cfg.outer_mode)
+    let mob_bpw = quant_bpw(.Vq8dU8)
+
+    // 2. Tokenize prompt via pure-Blood o200k byte-level BPE
+    let tok = new_byte_tokenizer()
+    let _hi = add_merge(mut tok, 72, 105, 0)
+    let prompt_ids = bpe_encode(tok, prompt)
+    let decoded = try { bpe_decode(tok, prompt_ids)? } catch { std.Malformed { .. } => "<malformed>" }
+
+    // 3. Verify pure-Blood FWHT + 4D Lattice VQ outlier suppression
+    let w: Vec<f64> = Vec.with_capacity(64)
+    for i in 0..64 {
+        let v = if i == 7 {
+            12.0
+        } else if i == 41 {
+            -9.5
+        } else {
+            ((i % 7).to_f64() - 3.0) * 0.15
+        }
+        w.push(v)
+    }
+    let st = vq4d_fwht_roundtrip(w)
+    let snr = st.orig_energy / st.err_energy
+
+    // 4. Verify pure-Blood Safetensors v1 parser on in-memory tensor block
+    let hdr = r#"{"blk.0.attn_norm.weight":{"dtype":"F32","shape":[2048],"data_offsets":[0,8192]}}"#
+    let sb = std.bytes.Bytes.new()
+    sb.push_u64_le(hdr.len())
+    sb.push_str(hdr)
+    for _ in 0..8192 {
+        sb.push_byte(0)
+    }
+    let st_ok = try {
+        let sf = parse_safetensors(sb.view_of())?
+        let raw = read_tensor_bytes(sf, sb.view_of(), "blk.0.attn_norm.weight")?
+        raw.len() == 8192
+    } catch {
+        SafetensorsError.TruncatedHeader | SafetensorsError.InvalidHeaderLength | SafetensorsError.InvalidJson | SafetensorsError.TensorNotFound { .. } | SafetensorsError.OutOfBounds { .. } => false
+    }
+
+    // 5. Execute live Metal GPU kernel suite via Algebraic Effect `GpuCompute`
+    let backend = GpuCompute.backend_name()
+    let wired_mib = GpuCompute.wired_max_mib()
+    let rep = GpuCompute.run_kernel_suite(2048)?
+
+    // 6. Run pure-Blood greedy/nucleus sampler step
+    let logits: Vec<f64> = [-1.2, 4.75, 2.1, 0.5, 4.75]
+    let recent: Vec<u32> = [eos_token_id(), end_message_id(), endoftext_id()]
+    let (next_tok, _) = sample_logits(logits, recent, cfg.sampler, 0x9E3779B97F4A7C15)
+
+    let kv_mib = estimate_kv_mib(cfg.max_ctx, cfg.kv_k4v2)
+    let out = "lattice-blood v0.1.0 — Full Blood 0.0.25 + Apple Silicon Metal Engine\n"
+    out.push("  GPU Backend:   $backend\n")
+    out.push("  Wired Cap:     $wired_mib MiB\n")
+    out.push("  Schedule:      ${sched.len()} visits (Core $core_bpw bpw / $core_lut KB LUT; Outer $outer_bpw bpw; 8D $mob_bpw bpw)\n")
+    out.push("  KV Cache:      ${cfg.max_ctx} ctx -> $kv_mib MiB (K4V2=${cfg.kv_k4v2})\n")
+    out.push("  Tokenizer:     ${prompt_ids.len()} tokens -> roundtrip=\"$decoded\"\n")
+    out.push("  FWHT + VQ4D:   max |w| ${st.max_abs_before} -> ${st.max_abs_after_fwht} (S/N=$snr)\n")
+    out.push("  Safetensors:   v1 header+payload verified=$st_ok\n")
+    out.push("  Metal Kernels: rmsnorm=${rep.rmsnorm_ms} ms | swiglu=${rep.swiglu_ms} ms | logit_cap=${rep.logit_cap_ms} ms\n")
+    out.push("  Memory Leak:   ${rep.wired_leaked_bytes} bytes (expected 0)\n")
+    out.push("  Sampler:       next_token_id=$next_tok (greedy exact parity)\n")
+    out
+}
+
+pub fn run_speed_bench() -> str needs { GpuCompute } fails { GpuError } {
+    // 1. Pure Blood CPU: 200,064 vocab greedy argmax (50 iters)
+    let vocab: u64 = 200064
+    let logits: Vec<f64> = Vec.filled(vocab, -1.5)
+    logits[123456] = 9.75
+    let empty: Vec<u32> = []
+    let cfg = default_greedy_config()
+    let t0 = std.perf.now_ns()
+    let last_tok: u32 = 0
+    for _ in 0..50 {
+        let (tok, _) = sample_logits(logits, empty, cfg, 42)
+        last_tok = tok
+    }
+    let t1 = std.perf.now_ns()
+    let sample_ms = (t1 - t0).to_f64() / 50.0 / 1.0e6
+
+    // 2. Pure Blood CPU: FWHT-64 + VQ4D roundtrip (2,000 blocks = 128K weights)
+    let w: Vec<f64> = Vec.with_capacity(64)
+    for i in 0..64 {
+        w.push(((i % 7).to_f64() - 3.0) * 0.25)
+    }
+    let t2 = std.perf.now_ns()
+    let acc_e: f64 = 0.0
+    for _ in 0..2000 {
+        let st = vq4d_fwht_roundtrip(w)
+        acc_e += st.orig_energy
+    }
+    let t3 = std.perf.now_ns()
+    let fwht_sec = (t3 - t2).to_f64() / 1.0e9
+    let mwps = (2000.0 * 64.0) / fwht_sec / 1.0e6
+
+    // 3. Live Metal GPU warm steady-state rmsnorm(2048) (50 sync dispatches)
+    let gpu_us = GpuCompute.bench_warm_rmsnorm_us(2048, 50)?
+
+    let out = "lattice-blood Speed Benchmark (--release --opt 3, Apple M1 Pro)\n"
+    out.push("  Blood CPU Sampler (200,064 vocab greedy): $sample_ms ms/tok (tok=$last_tok)\n")
+    out.push("  Blood CPU FWHT-64 + VQ4D roundtrip:       $mwps M weights/s (chk=$acc_e)\n")
+    out.push("  Metal GPU warm sync rmsnorm(N=2048):      $gpu_us us/dispatch (50 iters)\n")
+    out
+}
+
+test "full engine pipeline runs end-to-end under mock gpu layer" {
+    provide { GpuCompute.Mock } {
+        let cfg = default_ultra_config()
+        let report = run_full_engine_check(cfg, "Hi Blood!")?
+        assert report.contains("48 visits")
+        assert report.contains("verified=true")
+        assert report.contains("0 bytes")
+        assert report.contains("next_token_id=1")
+    }
+}

@@ -1,0 +1,195 @@
+namespace lattice_blood
+
+// Pure Blood token sampler (port of lattice-ml/src/sampler.zig):
+// Exact xorshift64* PRNG, greedy argmax, repeat/presence penalties, min_p, top_p nucleus sampling.
+
+@derive(Copy, Show)
+pub struct SamplerConfig {
+    pub temperature: f64
+    pub top_p: f64
+    pub min_p: f64
+    pub repeat_penalty: f64
+    pub presence_penalty: f64
+}
+
+pub fn default_greedy_config() -> SamplerConfig {
+    SamplerConfig {
+        temperature: 0.0
+        top_p: 0.95
+        min_p: 0.05
+        repeat_penalty: 1.0
+        presence_penalty: 0.0
+    }
+}
+
+@derive(Copy)
+struct Cand {
+    id: u32
+    prob: f64
+}
+
+@overflow(wrap)
+pub fn xorshift64_star(state: u64) -> (u64, f64) {
+    let x = if state == 0 { 0x9E3779B97F4A7C15 } else { state }
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    let u = (x * 0x2545F4914F6CDD1D) >> 40
+    let f = u.to_f64() / 16777216.0
+    (x, f)
+}
+
+fn apply_penalties(raw: f64, rep_pen: f64, pres_pen: f64) -> f64 {
+    let v = if pres_pen != 0.0 { raw - pres_pen } else { raw }
+    if rep_pen != 1.0 {
+        if v > 0.0 { v / rep_pen } else { v * rep_pen }
+    } else {
+        v
+    }
+}
+
+pub fn sample_logits(
+    logits: [f64],
+    recent_tokens: [u32],
+    cfg: SamplerConfig,
+    rng_state: u64,
+) -> (u32, u64) {
+    let n = logits.len()
+    if n == 0 {
+        return (0, rng_state)
+    }
+
+    let has_pen = (cfg.repeat_penalty != 1.0 || cfg.presence_penalty != 0.0) && recent_tokens.len() > 0
+    let seen: Set<u32> = Set.new()
+    if has_pen {
+        for i in 0..recent_tokens.len() {
+            seen.insert(recent_tokens[i])
+        }
+    }
+
+    // 1. Find max logit (ties broken by lowest token ID)
+    let best_id: u32 = 0
+    let max_val: f64 = -1.0e300
+    for i in 0..n {
+        let tid = i.to_u32()
+        let v = if has_pen && seen.contains(tid) {
+            apply_penalties(logits[i], cfg.repeat_penalty, cfg.presence_penalty)
+        } else {
+            logits[i]
+        }
+        if v > max_val {
+            max_val = v
+            best_id = tid
+        }
+    }
+
+    // Exact greedy argmax path
+    if cfg.temperature <= 0.0 {
+        return (best_id, rng_state)
+    }
+
+    // 2. Min-P filter + softmax candidates
+    let inv_t = 1.0 / cfg.temperature
+    let min_p_cut = if cfg.min_p > 0.0 && cfg.min_p < 1.0 { cfg.min_p } else { 0.0 }
+    let cands: Vec<Cand> = []
+    let sum_p: f64 = 0.0
+
+    for i in 0..n {
+        let tid = i.to_u32()
+        let v = if has_pen && seen.contains(tid) {
+            apply_penalties(logits[i], cfg.repeat_penalty, cfg.presence_penalty)
+        } else {
+            logits[i]
+        }
+        let p = ((v - max_val) * inv_t).exp()
+        if p >= min_p_cut {
+            cands.push(Cand { id: tid, prob: p })
+            sum_p += p
+        }
+    }
+
+    if cands.len() == 0 || sum_p <= 0.0 {
+        return (best_id, rng_state)
+    }
+
+    // Sort candidates descending by probability
+    cands.sort_by { a, b =>
+        if a.prob > b.prob {
+            .Less
+        } else if a.prob < b.prob {
+            .Greater
+        } else if a.id < b.id {
+            .Less
+        } else if a.id > b.id {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    // 3. Top-P nucleus cutoff
+    let top_p = if cfg.top_p > 0.0 && cfg.top_p < 1.0 { cfg.top_p } else { 1.0 }
+    let cum: f64 = 0.0
+    let keep: u64 = 0
+    for i in 0..cands.len() {
+        cum += cands[i].prob / sum_p
+        keep = i + 1
+        if cum >= top_p {
+            break
+        }
+    }
+
+    let kept_sum: f64 = 0.0
+    for i in 0..keep {
+        kept_sum += cands[i].prob
+    }
+
+    let (next_rng, u) = xorshift64_star(rng_state)
+    let target = u * kept_sum
+    let acc: f64 = 0.0
+    for i in 0..keep {
+        acc += cands[i].prob
+        if acc >= target {
+            return (cands[i].id, next_rng)
+        }
+    }
+    (cands[keep - 1].id, next_rng)
+}
+
+test "greedy argmax and repeat penalty" {
+    let logits: Vec<f64> = [1.0, 4.5, 4.5, 2.0]
+    let empty: Vec<u32> = []
+    let cfg = default_greedy_config()
+    // Tie goes to lowest token ID (1)
+    let (tok, _) = sample_logits(logits, empty, cfg, 42)
+    assert tok == 1
+
+    // Repeat penalty pushes token 1 below token 2
+    let recent: Vec<u32> = [1]
+    let pen_cfg = SamplerConfig {
+        temperature: 0.0
+        top_p: 0.95
+        min_p: 0.05
+        repeat_penalty: 1.5
+        presence_penalty: 0.0
+    }
+    let (tok2, _) = sample_logits(logits, recent, pen_cfg, 42)
+    assert tok2 == 2
+}
+
+test "stochastic top_p min_p sampling is deterministic" {
+    let logits: Vec<f64> = [0.0, 5.0, 4.8, -10.0]
+    let empty: Vec<u32> = []
+    let cfg = SamplerConfig {
+        temperature: 0.8
+        top_p: 0.9
+        min_p: 0.1
+        repeat_penalty: 1.0
+        presence_penalty: 0.0
+    }
+    let (t1, s1) = sample_logits(logits, empty, cfg, 12345)
+    let (t2, s2) = sample_logits(logits, empty, cfg, 12345)
+    assert t1 == t2
+    assert s1 == s2
+    assert t1 == 1 || t1 == 2
+}

@@ -1,0 +1,122 @@
+namespace lattice_blood
+
+// 48-visit Inkling-2-Mini Looped MoE Walk Schedule:
+// Prelude L00..05 (1x) -> Looped Core L06..17 (3x) -> Coda L18..23 (1x)
+
+@derive(Copy, Eq, Show)
+pub enum QuantMode {
+    Vq4dU8
+    Vq4d9bSgn
+    Vq4d10bSgn
+    Vq4d12bSgn
+    Vq8dU8
+}
+
+@derive(Copy, Eq, Show)
+pub enum LayerZone {
+    Prelude
+    Core
+    Coda
+}
+
+@derive(Copy, Eq, Show)
+pub struct Visit {
+    pub visit_idx: u64
+    pub layer_idx: u64
+    pub loop_pass: u64
+    pub zone: LayerZone
+    pub is_block_boundary: bool
+    pub quant_mode: QuantMode
+}
+
+pub fn quant_bpw(mode: QuantMode) -> f64 {
+    match mode {
+        .Vq4dU8 => 2.125
+        .Vq4d9bSgn => 2.375
+        .Vq4d10bSgn => 2.625
+        .Vq4d12bSgn => 3.125
+        .Vq8dU8 => 1.125
+    }
+}
+
+pub fn quant_lut_kb(mode: QuantMode) -> u64 {
+    match mode {
+        .Vq4dU8 => 2
+        .Vq4d9bSgn => 2
+        .Vq4d10bSgn => 4
+        .Vq4d12bSgn => 4
+        .Vq8dU8 => 4
+    }
+}
+
+// Build the exact 48-visit Inkling-2-Mini schedule for a chosen profile:
+// core_mode: quant mode for Looped Core L06..17 (visited 3x)
+// outer_mode: quant mode for Prelude L00..05 and Coda L18..23 (visited 1x)
+pub fn build_schedule(core_mode: QuantMode, outer_mode: QuantMode, loop_passes: u64) -> Vec<Visit> {
+    let visits: Vec<Visit> = Vec.with_capacity(12 + 12 * loop_passes)
+    let idx: u64 = 0
+
+    // Prelude: L00..05
+    for layer in 0..6 {
+        let boundary = layer == 0
+        visits.push(Visit {
+            visit_idx: idx
+            layer_idx: layer
+            loop_pass: 0
+            zone: .Prelude
+            is_block_boundary: boundary
+            quant_mode: outer_mode
+        })
+        idx += 1
+    }
+
+    // Looped Core: L06..17 x loop_passes (default 3 -> 36 visits)
+    for pass in 0..loop_passes {
+        for layer in 6..18 {
+            let boundary = layer == 6 || layer == 12
+            visits.push(Visit {
+                visit_idx: idx
+                layer_idx: layer
+                loop_pass: pass
+                zone: .Core
+                is_block_boundary: boundary
+                quant_mode: core_mode
+            })
+            idx += 1
+        }
+    }
+
+    // Coda: L18..23
+    for layer in 18..24 {
+        let boundary = layer == 18
+        visits.push(Visit {
+            visit_idx: idx
+            layer_idx: layer
+            loop_pass: 0
+            zone: .Coda
+            is_block_boundary: boundary
+            quant_mode: outer_mode
+        })
+        idx += 1
+    }
+
+    visits
+}
+
+test "inkling 48-visit schedule invariants" {
+    let sched = build_schedule(.Vq4d12bSgn, .Vq4d10bSgn, 3)
+    assert sched.len() == 48
+    assert sched[0].layer_idx == 0
+    assert sched[0].is_block_boundary
+    assert sched[6].layer_idx == 6
+    assert sched[6].loop_pass == 0
+    assert sched[18].layer_idx == 6
+    assert sched[18].loop_pass == 1
+    assert sched[30].layer_idx == 6
+    assert sched[30].loop_pass == 2
+    assert sched[42].layer_idx == 18
+    assert sched[42].is_block_boundary
+    assert sched[47].layer_idx == 23
+    assert quant_bpw(.Vq8dU8) == 1.125
+    assert quant_lut_kb(.Vq4dU8) == 2
+}

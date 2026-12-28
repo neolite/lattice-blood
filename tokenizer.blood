@@ -1,0 +1,183 @@
+namespace lattice_blood
+
+// Pure Blood GPT-2 / o200k byte-level BPE tokenizer (port of lattice-ml/src/tokenizer.zig).
+// Exact 256-entry byte <-> Unicode codepoint table + BPE merge encoder + UTF-8 decoder.
+
+pub fn eos_token_id() -> u32 { 200006 }
+pub fn end_message_id() -> u32 { 200010 }
+pub fn endoftext_id() -> u32 { 199999 }
+
+@derive(Copy)
+pub struct MergeRule {
+    pub rank: u32
+    pub merged_id: u32
+}
+
+pub struct BpeTokenizer {
+    pub byte_to_cp: Vec<u32>
+    pub cp_to_byte: Vec<i32>
+    pub vocab: Map<str, u32>
+    pub id_to_piece: Vec<str>
+    pub merges: Map<u64, MergeRule>
+}
+
+pub fn build_byte_to_unicode() -> Vec<u32> {
+    let table: Vec<u32> = Vec.filled(256, 0)
+    let used: Vec<bool> = Vec.filled(256, false)
+    for b in 0..256 {
+        let keep = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255)
+        if keep {
+            table[b] = b.to_u32()
+            used[b] = true
+        }
+    }
+    let next_cp: u32 = 256
+    for b in 0..256 {
+        if !used[b] {
+            table[b] = next_cp
+            next_cp += 1
+        }
+    }
+    table
+}
+
+pub fn build_cp_to_byte(b2u: [u32]) -> Vec<i32> {
+    let table: Vec<i32> = Vec.filled(324, -1)
+    for b in 0..256 {
+        let cp = b2u[b].to_u64()
+        table[cp] = b.to_i32()
+    }
+    table
+}
+
+fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+fn pair_key(a: u32, b: u32) -> u64 {
+    (a.to_u64() << 32) | b.to_u64()
+}
+
+// Create a base byte-level tokenizer (256 single-byte tokens + optional BPE merges).
+pub fn new_byte_tokenizer() -> BpeTokenizer {
+    let b2u = build_byte_to_unicode()
+    let u2b = build_cp_to_byte(b2u)
+    let vocab: Map<str, u32> = Map.new()
+    let id_to_piece: Vec<str> = Vec.with_capacity(512)
+    for b in 0..256 {
+        let buf = std.bytes.Bytes.new()
+        push_utf8_cp(mut buf, b2u[b])
+        let piece = try { buf.to_str()? } catch { std.Malformed { .. } => "?" }
+        vocab.insert(piece.clone(), b.to_u32())
+        id_to_piece.push(move piece)
+    }
+    BpeTokenizer {
+        byte_to_cp: move b2u
+        cp_to_byte: move u2b
+        vocab: move vocab
+        id_to_piece: move id_to_piece
+        merges: Map.new()
+    }
+}
+
+// Register a BPE merge rule (left_id + right_id -> new merged piece).
+pub fn add_merge(mut tok: BpeTokenizer, left_id: u32, right_id: u32, rank: u32) -> u32 {
+    let merged = tok.id_to_piece[left_id.to_u64()].clone()
+    merged.push(tok.id_to_piece[right_id.to_u64()])
+    let new_id = tok.id_to_piece.len().to_u32()
+    tok.vocab.insert(merged.clone(), new_id)
+    tok.id_to_piece.push(move merged)
+    tok.merges.insert(pair_key(left_id, right_id), MergeRule { rank: rank, merged_id: new_id })
+    new_id
+}
+
+// Encode arbitrary UTF-8 text into BPE token IDs using greedy lowest-rank merges.
+pub fn bpe_encode(tok: BpeTokenizer, text: str) -> Vec<u32> {
+    let raw = std.bytes.of_str(text)
+    let ids: Vec<u32> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        ids.push(raw[i].to_u32())
+    }
+    loop () {
+        if ids.len() < 2 {
+            break
+        }
+        let best_rank: u32 = 0xFFFFFFFF
+        let best_pos: u64 = 0
+        let best_merged: u32 = 0
+        let found = false
+        for i in 0..(ids.len() - 1) {
+            let k = pair_key(ids[i], ids[i + 1])
+            if tok.merges.get_view(k) is .Some(rule) {
+                if rule.rank < best_rank {
+                    best_rank = rule.rank
+                    best_pos = i
+                    best_merged = rule.merged_id
+                    found = true
+                }
+            }
+        }
+        if !found {
+            break
+        }
+        let next_ids: Vec<u32> = Vec.with_capacity(ids.len() - 1)
+        let i: u64 = 0
+        while i < ids.len() {
+            if i == best_pos {
+                next_ids.push(best_merged)
+                i += 2
+            } else {
+                next_ids.push(ids[i])
+                i += 1
+            }
+        }
+        ids = move next_ids
+    }
+    ids
+}
+
+// Decode BPE token IDs back into exact UTF-8 text via GPT-2/o200k byte table.
+pub fn bpe_decode(tok: BpeTokenizer, ids: [u32]) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    for i in 0..ids.len() {
+        let id = ids[i].to_u64()
+        if id < tok.id_to_piece.len() {
+            let piece = tok.id_to_piece[id]
+            for cp in piece.chars() {
+                let cpi = cp.to_u64()
+                if cpi < tok.cp_to_byte.len() && tok.cp_to_byte[cpi] >= 0 {
+                    out.push_byte(tok.cp_to_byte[cpi].to_u8())
+                }
+            }
+        }
+    }
+    out.to_str()?
+}
+
+test "o200k byte-level BPE roundtrip ASCII and Cyrillic" {
+    let tok = new_byte_tokenizer()
+    // Merge 'h'+'i' -> "hi", ' '+'B' -> " B"
+    let hi_id = add_merge(mut tok, 104, 105, 0)
+    let _sp_b = add_merge(mut tok, 32, 66, 1)
+
+    let text = "hi Blood — привет 26B!"
+    let ids = bpe_encode(tok, text)
+    assert ids[0] == hi_id
+    let back = bpe_decode(tok, ids)?
+    assert back == text
+    assert eos_token_id() == 200006
+}

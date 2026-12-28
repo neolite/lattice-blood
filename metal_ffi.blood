@@ -1,0 +1,160 @@
+namespace lattice_blood
+
+// Real C/Objective-C Metal FFI bridge to lattice-ml's metal_compute.m (liblattice_metal.a)
+// wrapped behind an idiomatic Blood Algebraic Effect: `service GpuCompute`.
+
+@derive(Show)
+pub struct GpuError {
+    pub code: i32
+    pub msg: str
+}
+
+@derive(Copy, Show)
+pub struct MetalSuiteReport {
+    pub rmsnorm_ms: f64
+    pub swiglu_ms: f64
+    pub logit_cap_ms: f64
+    pub wired_leaked_bytes: u64
+}
+
+@repr(transparent)
+@derive(Copy)
+pub struct MetalCtx {
+    priv raw: u64
+}
+
+@repr(transparent)
+@derive(Copy)
+pub struct MetalBuf {
+    priv raw: u64
+}
+
+// Direct C ABI symbols exported by metal_compute.m
+extern service MetalC {
+    fn device_wired_max() -> u64 = "mc_device_wired_max"
+    fn create(path: std.ffi.CStr, max_budget: u64, info: Option<std.ffi.MutPtr<u8>>) -> Option<MetalCtx> = "mc_create"
+    fn destroy(ctx: MetalCtx) -> () = "mc_destroy"
+    fn alloc_buf(ctx: MetalCtx, bytes: std.ffi.CSize, tag: std.ffi.CStr) -> Option<MetalBuf> = "mc_alloc_buf"
+    fn free_buf(ctx: MetalCtx, buf: MetalBuf) -> () = "mc_free_buf"
+    fn wired_allocated(ctx: MetalCtx) -> u64 = "mc_wired_allocated"
+    fn run_rmsnorm(ctx: MetalCtx, x: MetalBuf, w: MetalBuf, out: MetalBuf, n: u32, eps: f32, has_w: u32) -> f64 = "mc_run_rmsnorm"
+    fn run_swiglu_softcap(ctx: MetalCtx, gate: MetalBuf, up: MetalBuf, out: MetalBuf, n: u32, gate_cap: f32, up_cap: f32) -> f64 = "mc_run_swiglu_softcap"
+    fn run_logit_softcap(ctx: MetalCtx, x: MetalBuf, n: u32, cap: f32) -> f64 = "mc_run_logit_softcap"
+}
+
+// Algebraic Effect interface for GPU compute (swappable between Mock and live Metal!)
+pub service GpuCompute {
+    fn backend_name() -> str
+    fn wired_max_mib() -> u64
+    fn run_kernel_suite(n: u32) -> MetalSuiteReport fails { GpuError }
+    fn bench_warm_rmsnorm_us(n: u32, iters: u64) -> f64 fails { GpuError }
+}
+
+// Deterministic Mock layer for zero-GPU unit tests
+pub layer GpuCompute.Mock: GpuCompute {
+    fn backend_name() -> str {
+        "MockGPU (deterministic test layer)"
+    }
+    fn wired_max_mib() -> u64 {
+        11264
+    }
+    fn run_kernel_suite(_n: u32) -> MetalSuiteReport fails { GpuError } {
+        MetalSuiteReport {
+            rmsnorm_ms: 0.042
+            swiglu_ms: 0.038
+            logit_cap_ms: 0.029
+            wired_leaked_bytes: 0
+        }
+    }
+    fn bench_warm_rmsnorm_us(_n: u32, _iters: u64) -> f64 fails { GpuError } {
+        18.0
+    }
+}
+
+// Live Apple Silicon Metal layer backed by metal_compute.m + kernels/lattice.metal
+pub layer GpuCompute.Metal: GpuCompute needs { MetalC } {
+    fn backend_name() -> str {
+        "Apple Silicon Metal (metal_compute.m via Blood FFI)"
+    }
+    fn wired_max_mib() -> u64 {
+        MetalC.device_wired_max() / (1024 * 1024)
+    }
+    fn run_kernel_suite(n: u32) -> MetalSuiteReport fails { GpuError } {
+        let budget = MetalC.device_wired_max()
+        let .Some(ctx) = MetalC.create(c"kernels/lattice.metal", budget, .None) else {
+            fail GpuError { code: -1, msg: "mc_create failed (check kernels/lattice.metal)" }
+        }
+        defer MetalC.destroy(ctx)
+
+        let bytes = std.ffi.CSize.from_u64(n.to_u64() * 4)
+        let .Some(ba) = MetalC.alloc_buf(ctx, bytes, c"blood_a") else {
+            fail GpuError { code: -2, msg: "alloc a failed" }
+        }
+        let .Some(bb) = MetalC.alloc_buf(ctx, bytes, c"blood_b") else {
+            MetalC.free_buf(ctx, ba)
+            fail GpuError { code: -3, msg: "alloc b failed" }
+        }
+        let .Some(bc) = MetalC.alloc_buf(ctx, bytes, c"blood_c") else {
+            MetalC.free_buf(ctx, bb)
+            MetalC.free_buf(ctx, ba)
+            fail GpuError { code: -4, msg: "alloc c failed" }
+        }
+
+        let rms_ms = MetalC.run_rmsnorm(ctx, ba, bb, bc, n, 1.0e-6, 0)
+        let swi_ms = MetalC.run_swiglu_softcap(ctx, ba, bb, bc, n, 7.0, 7.0)
+        let cap_ms = MetalC.run_logit_softcap(ctx, bc, n, 30.0)
+
+        MetalC.free_buf(ctx, bc)
+        MetalC.free_buf(ctx, bb)
+        MetalC.free_buf(ctx, ba)
+        let leaked = MetalC.wired_allocated(ctx)
+
+        MetalSuiteReport {
+            rmsnorm_ms: rms_ms
+            swiglu_ms: swi_ms
+            logit_cap_ms: cap_ms
+            wired_leaked_bytes: leaked
+        }
+    }
+    fn bench_warm_rmsnorm_us(n: u32, iters: u64) -> f64 fails { GpuError } {
+        let budget = MetalC.device_wired_max()
+        let .Some(ctx) = MetalC.create(c"kernels/lattice.metal", budget, .None) else {
+            fail GpuError { code: -1, msg: "mc_create failed" }
+        }
+        defer MetalC.destroy(ctx)
+        let bytes = std.ffi.CSize.from_u64(n.to_u64() * 4)
+        let .Some(ba) = MetalC.alloc_buf(ctx, bytes, c"bench_a") else {
+            fail GpuError { code: -2, msg: "alloc a failed" }
+        }
+        let .Some(bb) = MetalC.alloc_buf(ctx, bytes, c"bench_b") else {
+            MetalC.free_buf(ctx, ba)
+            fail GpuError { code: -3, msg: "alloc b failed" }
+        }
+        let .Some(bc) = MetalC.alloc_buf(ctx, bytes, c"bench_c") else {
+            MetalC.free_buf(ctx, bb)
+            MetalC.free_buf(ctx, ba)
+            fail GpuError { code: -4, msg: "alloc c failed" }
+        }
+        // 5 warmup dispatches
+        for _ in 0..5 {
+            let _ = MetalC.run_rmsnorm(ctx, ba, bb, bc, n, 1.0e-6, 0)
+        }
+        let total_ms: f64 = 0.0
+        for _ in 0..iters {
+            total_ms += MetalC.run_rmsnorm(ctx, ba, bb, bc, n, 1.0e-6, 0)
+        }
+        MetalC.free_buf(ctx, bc)
+        MetalC.free_buf(ctx, bb)
+        MetalC.free_buf(ctx, ba)
+        (total_ms * 1000.0) / iters.to_f64()
+    }
+}
+
+test "mock gpu algebraic effect suite works without hardware" {
+    provide { GpuCompute.Mock } {
+        assert GpuCompute.wired_max_mib() == 11264
+        let rep = GpuCompute.run_kernel_suite(2048)?
+        assert rep.rmsnorm_ms > 0.0
+        assert rep.wired_leaked_bytes == 0
+    }
+}
